@@ -419,9 +419,36 @@ export interface PathScene {
   bounds: { minX: number; maxX: number; minY: number; maxY: number };
 }
 
+export interface PathOptions {
+  /** how far u moves each step */
+  step: number;
+  /** keep every this-many-th point in the returned path */
+  sampleEvery: number;
+  /** a target is hit when a point of the path is closer than this to its centre. Default: each target's own r. */
+  hitRadius?: number;
+  /** added to y per unit of u (wind) */
+  drift?: number;
+  /** the id of a target to pass over until u reaches ignoreFor (the thing the path starts from) */
+  ignore?: string;
+  ignoreFor?: number;
+  /**
+   * Also check the straight line between two neighbouring points, in pieces of this length. Default: off, only
+   * the points themselves are checked, so a curve that climbs steeply between two points jumps over what lies
+   * between them. Set it to about `step` for a path that cannot jump over a target or a solid.
+   */
+  maxGap?: number;
+  /** measure distances as sqrt(dx*dx + dy*dy): the same on every JavaScript engine (see WorldDef.portable) */
+  portable?: boolean;
+}
+
 export interface PathResult {
-  /** sampled points, rounded to 2 places: the start, every sampleEvery-th step, and where it ended */
+  /**
+   * sampled points, rounded to 2 places: the start, then every sampleEvery-th step. A path that stops in a
+   * solid also ends with the point where it stopped. One that leaves the field or fizzles ends with its last
+   * sample, which can be up to sampleEvery - 1 steps before the end.
+   */
   path: [number, number][];
+  /** ids of the targets hit, in the order they were hit */
   hits: string[];
   end: "edge" | "solid" | "fizzled";
   /** where it struck a solid, if it did */
@@ -433,38 +460,87 @@ const round2 = (v: number) => Math.round(v * 100) / 100;
 /**
  * Walk a path y = f(u) from a start point in steps of `step` along u, where x moves `dir` per unit u, and stop
  * at the field's edge, inside a solid (not in one of its holes), or where f is not a finite number. Targets
- * within `hitRadius` of a point on the way are hit (each once); `ignore` is passed over until u reaches ignoreFor.
+ * within their radius (or `hitRadius`) of a point on the way are hit (each once); `ignore` is passed over until
+ * u reaches ignoreFor. Only the points are checked unless `maxGap` is set.
  */
-export function walkPath(
-  scene: PathScene,
-  from: Vec,
-  dir: 1 | -1,
-  f: (u: number) => number,
-  opts: { step: number; sampleEvery: number; hitRadius: number; drift?: number; ignore?: string; ignoreFor?: number },
-): PathResult {
-  const f0 = f(0);
+export function walkPath(scene: PathScene, from: Vec, dir: 1 | -1, f: (u: number) => number, opts: PathOptions): PathResult {
+  check(isObject(scene) && isObject(scene.bounds), "walkPath: scene", "an object with targets, solids and bounds", scene);
+  const { minX, maxX, minY, maxY } = scene.bounds;
+  for (const [name, v] of Object.entries({ minX, maxX, minY, maxY })) finite(v, `walkPath: bounds.${name}`);
+  if (minX > maxX) throw new Error(`walkPath: bounds: minX must not be above maxX (got ${minX} and ${maxX})`);
+  if (minY > maxY) throw new Error(`walkPath: bounds: minY must not be above maxY (got ${minY} and ${maxY})`);
+  list(scene.targets, "walkPath: targets");
+  for (const t of scene.targets) {
+    check(isObject(t) && typeof t.id === "string", "walkPath: a target", "an object with an id", t);
+    circle(t, `walkPath: target "${t.id}"`);
+  }
+  list(scene.solids, "walkPath: solids");
+  scene.solids.forEach((s, i) => {
+    circle(s, `walkPath: solid ${i}`);
+    (s.holes ?? []).forEach((h, k) => circle(h, `walkPath: solid ${i}, hole ${k}`));
+  });
+  check(isObject(from), "walkPath: from", "a point", from);
+  finite(from.x, "walkPath: from.x");
+  finite(from.y, "walkPath: from.y");
+  check(dir === 1 || dir === -1, "walkPath: dir", "1 or -1", dir);
+  check(typeof f === "function", "walkPath: f", "a function", f);
+  check(isObject(opts), "walkPath: opts", "an object", opts);
+  // a step of 0 or less, or NaN, would never reach the edge
+  above0(opts.step, "walkPath: step");
+  whole(opts.sampleEvery, 1, "walkPath: sampleEvery");
+  if (opts.hitRadius !== undefined) atLeast0(opts.hitRadius, "walkPath: hitRadius");
+  if (opts.drift !== undefined) finite(opts.drift, "walkPath: drift");
+  if (opts.ignoreFor !== undefined) finite(opts.ignoreFor, "walkPath: ignoreFor");
+  if (opts.maxGap !== undefined) above0(opts.maxGap, "walkPath: maxGap");
+  flag(opts.portable, "walkPath: portable");
+
+  const length = opts.portable ? exactLength : Math.hypot;
   const path: [number, number][] = [[round2(from.x), round2(from.y)]];
   const hits = new Set<string>();
-  if (!Number.isFinite(f0)) return { path, hits: [], end: "fizzled", at: null };
-  const { minX, maxX, minY, maxY } = scene.bounds;
+  const done = (end: PathResult["end"], at: Vec | null = null): PathResult => ({ path, hits: [...hits], end, at });
+  /** Look at one point of the path: note the targets it hits, and say if the path ends there. */
+  const visit = (x: number, y: number, u: number): "edge" | "solid" | null => {
+    if (x < minX || x > maxX || y < minY || y > maxY) return "edge";
+    for (const t of scene.targets) {
+      if (hits.has(t.id)) continue;
+      if (t.id === opts.ignore && u < (opts.ignoreFor ?? 0)) continue;
+      if (length(t.x - x, t.y - y) < (opts.hitRadius ?? t.r)) hits.add(t.id);
+    }
+    const solid = scene.solids.some((s) => length(s.x - x, s.y - y) < s.r && !(s.holes ?? []).some((h) => length(h.x - x, h.y - y) < h.r));
+    return solid ? "solid" : null;
+  };
+
+  const f0 = f(0);
+  if (!Number.isFinite(f0)) return done("fizzled");
+  let px = from.x, py = from.y; // the point before this one
   for (let i = 1; ; i++) {
     const u = i * opts.step;
     const x = from.x + dir * u;
     const fy = f(u);
-    if (!Number.isFinite(fy)) return { path, hits: [...hits], end: "fizzled", at: null };
+    if (!Number.isFinite(fy)) return done("fizzled");
     const y = from.y + fy - f0 + (opts.drift ?? 0) * u;
-    if (x < minX || x > maxX || y < minY || y > maxY) return { path, hits: [...hits], end: "edge", at: null };
-    for (const t of scene.targets) {
-      if (hits.has(t.id)) continue;
-      if (t.id === opts.ignore && u < (opts.ignoreFor ?? 0)) continue;
-      if (Math.hypot(t.x - x, t.y - y) < opts.hitRadius) hits.add(t.id);
+    let end: "edge" | "solid" | null = null, ex = x, ey = y; // how the path ends at this step, and where
+    if (opts.maxGap !== undefined) {
+      // walk the straight line from the point before, a piece at a time, so nothing between the two is jumped over
+      const dx = x - px, dy = y - py, far = length(dx, dy);
+      // the line's direction; a jump too big to measure goes straight up or down
+      const ux = far === Infinity ? 0 : dx / far, uy = far === Infinity ? Math.sign(dy) : dy / far;
+      for (let k = 1; end === null && k * opts.maxGap < far; k++) {
+        ex = px + ux * k * opts.maxGap;
+        ey = py + uy * k * opts.maxGap;
+        end = visit(ex, ey, u);
+      }
+      if (end === null) { ex = x; ey = y; }
     }
-    const solid = scene.solids.some((s) => Math.hypot(s.x - x, s.y - y) < s.r && !(s.holes ?? []).some((h) => Math.hypot(h.x - x, h.y - y) < h.r));
-    if (solid) {
-      path.push([round2(x), round2(y)]);
-      return { path, hits: [...hits], end: "solid", at: { x: round2(x), y: round2(y) } };
+    end ??= visit(x, y, u);
+    if (end === "edge") return done("edge");
+    if (end === "solid") {
+      path.push([round2(ex), round2(ey)]);
+      return done("solid", { x: round2(ex), y: round2(ey) });
     }
     if (i % opts.sampleEvery === 0) path.push([round2(x), round2(y)]);
+    px = x;
+    py = y;
   }
 }
 
