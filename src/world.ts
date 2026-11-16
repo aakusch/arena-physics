@@ -66,6 +66,28 @@ export interface WorldDef {
   bodies: BodyDef[];
   solids?: Solid[];
   zones?: Zone[];
+  /**
+   * The fastest a body may move. A faster body is slowed to this speed just before it moves. Default: no limit.
+   * Without a limit a fast body can jump over things: see `substeps`.
+   */
+  maxSpeed?: number;
+  /**
+   * Make each step's move in this many equal parts, with solids and contacts handled after each part. Default 1.
+   * A body moves its whole part at once, so it can jump over a thing smaller than the jump. Nothing can pass
+   * through a body or a solid when maxSpeed x dt / substeps is no more than the smallest body radius.
+   */
+  substeps?: number;
+  /**
+   * Measure distances as sqrt(dx*dx + dy*dy), which every JavaScript engine rounds the same way. Default false:
+   * Math.hypot, whose last digit differs between engines (Node and Chrome against Safari and Bun), so a long
+   * run can end differently on another engine. Turn it on for results that are the same everywhere.
+   */
+  portable?: boolean;
+  /**
+   * Treat numbers that are not finite as errors: accelerate() and impulse() reject them, and step() stops if a
+   * body's position or velocity is NaN or infinite. Default false: they are taken as they are.
+   */
+  strict?: boolean;
 }
 
 export interface Contact {
@@ -76,7 +98,7 @@ export interface Contact {
   ny: number;
   /** how fast the two were closing along the normal before they bounced (0 if they were not closing) */
   speed: number;
-  /** true when the two were not touching at the end of the previous step */
+  /** true when the two did not touch in the previous step */
   fresh: boolean;
 }
 
@@ -97,7 +119,10 @@ export interface Hooks {
   drag?: (b: Body) => number | undefined;
 }
 
-const insideCircle = (p: Vec, c: Circle) => Math.hypot(p.x - c.x, p.y - c.y) < c.r;
+/** Length of (x, y). Math.hypot is the default; exactLength is the same on every JavaScript engine. */
+type Length = (x: number, y: number) => number;
+const exactLength: Length = (x, y) => Math.sqrt(x * x + y * y);
+const insideCircle = (p: Vec, c: Circle, length: Length) => length(p.x - c.x, p.y - c.y) < c.r;
 /** The name of a pair of bodies in the set of touching pairs. JSON keeps any two pairs of ids apart. */
 const pairKey = (a: Body, b: Body) => JSON.stringify([a.id, b.id]);
 
@@ -113,6 +138,8 @@ const finite = (v: unknown, what: string) => check(isNumber(v), what, "a finite 
 const above0 = (v: unknown, what: string) => check(isNumber(v) && v > 0, what, "a finite number above 0", v);
 const atLeast0 = (v: unknown, what: string) => check(isNumber(v) && v >= 0, what, "a finite number, 0 or more", v);
 const list = (v: unknown, what: string) => check(Array.isArray(v), what, "a list", v);
+const whole = (v: unknown, min: number, what: string) => check(Number.isInteger(v) && (v as number) >= min, what, `a whole number, ${min} or more`, v);
+const flag = (v: unknown, what: string) => check(v === undefined || typeof v === "boolean", what, "true or false", v);
 function circle(c: Circle, what: string) {
   check(isObject(c), what, "an object", c);
   finite(c.x, `${what}: x`);
@@ -124,6 +151,10 @@ export class World {
   readonly dt: number;
   readonly drag: number;
   readonly restitution: number;
+  readonly maxSpeed: number | undefined;
+  readonly substeps: number;
+  readonly portable: boolean;
+  readonly strict: boolean;
   /** In list order. The order matters: pairs of bodies are resolved in it. */
   readonly bodies: Body[] = [];
   readonly solids: Solid[];
@@ -134,6 +165,7 @@ export class World {
   /** the bodies that bounced off a solid in the last step */
   solidHits: SolidHit[] = [];
   private touching = new Set<string>();
+  private readonly length: Length;
 
   /** Build a world from its description. The world copies the description: changing one later does not change the other. */
   constructor(def: WorldDef) {
@@ -144,9 +176,18 @@ export class World {
     list(def.bodies, "World: bodies");
     if (def.solids !== undefined) list(def.solids, "World: solids");
     if (def.zones !== undefined) list(def.zones, "World: zones");
+    if (def.maxSpeed !== undefined) above0(def.maxSpeed, "World: maxSpeed");
+    if (def.substeps !== undefined) whole(def.substeps, 1, "World: substeps");
+    flag(def.portable, "World: portable");
+    flag(def.strict, "World: strict");
     this.dt = def.dt;
     this.drag = def.drag;
     this.restitution = def.restitution;
+    this.maxSpeed = def.maxSpeed;
+    this.substeps = def.substeps ?? 1;
+    this.portable = def.portable ?? false;
+    this.strict = def.strict ?? false;
+    this.length = this.portable ? exactLength : Math.hypot;
     for (const b of def.bodies) this.bodies.push(this.makeBody(b));
     this.solids = (def.solids ?? []).map((s, i) => {
       const what = `World: solid ${i}`;
@@ -197,7 +238,7 @@ export class World {
 
   /** The first zone a point is in, or null. */
   zoneAt(p: Vec): Zone | null {
-    return this.zones.find((z) => insideCircle(p, z)) ?? null;
+    return this.zones.find((z) => insideCircle(p, z, this.length)) ?? null;
   }
 
   /** How much of its thrust a body gets where it stands: its zone's grip, else 1. */
@@ -221,61 +262,81 @@ export class World {
 
   /** Change a body's velocity by an acceleration over one step (thrust). */
   accelerate(b: Body, ax: number, ay: number) {
+    if (this.strict) check(isNumber(ax) && isNumber(ay), `accelerate: body "${b.id}": ax and ay`, "finite numbers", `${ax}, ${ay}`);
     b.vx += ax * this.dt;
     b.vy += ay * this.dt;
   }
 
   /** Change a body's velocity at once (a dash, a kick). */
   impulse(b: Body, dvx: number, dvy: number) {
+    if (this.strict) check(isNumber(dvx) && isNumber(dvy), `impulse: body "${b.id}": dvx and dvy`, "finite numbers", `${dvx}, ${dvy}`);
     b.vx += dvx;
     b.vy += dvy;
   }
 
   /**
-   * Advance one step. Returns the contacts between bodies after this step's collisions.
+   * Advance one step. Returns the contacts between bodies in this step, one for each pair that touched.
    * Two centres on exactly the same point have no direction between them: the engine then uses +x.
    */
   step(): Contact[] {
-    const dt = this.dt;
-    this.solidHits = [];
-    for (const b of this.bodies) {
-      const keep = Math.max(0, 1 - this.dragOf(b) * dt);
-      b.vx *= keep;
-      b.vy *= keep;
-      b.x += b.vx * dt;
-      b.y += b.vy * dt;
-      for (const s of this.solids) {
-        const dx = b.x - s.x, dy = b.y - s.y, d = Math.hypot(dx, dy), min = s.r + b.r;
-        if (!(d < min) || s.holes?.some((h) => insideCircle(b, h))) continue;
-        const nx = d > 0 ? dx / d : 1, ny = d > 0 ? dy / d : 0, vn = b.vx * nx + b.vy * ny;
-        if (vn < 0) {
-          b.vx -= (1 + s.bounce) * vn * nx; b.vy -= (1 + s.bounce) * vn * ny;
-          this.solidHits.push({ body: b, solid: s, nx, ny, speed: -vn });
+    if (this.strict) {
+      for (const b of this.bodies) {
+        if (!(isNumber(b.x) && isNumber(b.y) && isNumber(b.vx) && isNumber(b.vy))) {
+          throw new Error(`Body "${b.id}" has a position or velocity that is not a finite number (x ${b.x}, y ${b.y}, vx ${b.vx}, vy ${b.vy})`);
         }
-        b.x = s.x + nx * min; b.y = s.y + ny * min;
       }
     }
+    const length = this.length;
+    // the time of one part of the move: the whole step unless the world has substeps
+    const dt = this.dt / this.substeps;
     const contacts: Contact[] = [];
     const now = new Set<string>();
-    for (let i = 0; i < this.bodies.length; i++) {
-      for (let j = i + 1; j < this.bodies.length; j++) {
-        const a = this.bodies[i]!, b = this.bodies[j]!;
-        const dx = b.x - a.x, dy = b.y - a.y, dist = Math.hypot(dx, dy);
-        if (!(dist < a.r + b.r)) continue;
-        const nx = dist > 0 ? dx / dist : 1, ny = dist > 0 ? dy / dist : 0;
-        const ma = this.massOf(a), mb = this.massOf(b);
-        const rel = (a.vx - b.vx) * nx + (a.vy - b.vy) * ny;
-        if (rel > 0) {
-          const j0 = ((1 + this.restitution) * rel) / (1 / ma + 1 / mb);
-          a.vx -= (j0 / ma) * nx; a.vy -= (j0 / ma) * ny;
-          b.vx += (j0 / mb) * nx; b.vy += (j0 / mb) * ny;
+    this.solidHits = [];
+    for (let part = 0; part < this.substeps; part++) {
+      for (const b of this.bodies) {
+        if (part === 0) {
+          const keep = Math.max(0, 1 - this.dragOf(b) * this.dt);
+          b.vx *= keep;
+          b.vy *= keep;
         }
-        const push = a.r + b.r - dist;
-        a.x -= nx * push * (mb / (ma + mb)); a.y -= ny * push * (mb / (ma + mb));
-        b.x += nx * push * (ma / (ma + mb)); b.y += ny * push * (ma / (ma + mb));
-        const k = pairKey(a, b);
-        now.add(k);
-        contacts.push({ a, b, nx, ny, speed: Math.max(0, rel), fresh: !this.touching.has(k) });
+        if (this.maxSpeed !== undefined) {
+          const speed = length(b.vx, b.vy);
+          if (speed > this.maxSpeed) { b.vx = (b.vx / speed) * this.maxSpeed; b.vy = (b.vy / speed) * this.maxSpeed; }
+        }
+        b.x += b.vx * dt;
+        b.y += b.vy * dt;
+        for (const s of this.solids) {
+          const dx = b.x - s.x, dy = b.y - s.y, d = length(dx, dy), min = s.r + b.r;
+          if (!(d < min) || s.holes?.some((h) => insideCircle(b, h, length))) continue;
+          const nx = d > 0 ? dx / d : 1, ny = d > 0 ? dy / d : 0, vn = b.vx * nx + b.vy * ny;
+          if (vn < 0) {
+            b.vx -= (1 + s.bounce) * vn * nx; b.vy -= (1 + s.bounce) * vn * ny;
+            this.solidHits.push({ body: b, solid: s, nx, ny, speed: -vn });
+          }
+          b.x = s.x + nx * min; b.y = s.y + ny * min;
+        }
+      }
+      for (let i = 0; i < this.bodies.length; i++) {
+        for (let j = i + 1; j < this.bodies.length; j++) {
+          const a = this.bodies[i]!, b = this.bodies[j]!;
+          const dx = b.x - a.x, dy = b.y - a.y, dist = length(dx, dy);
+          if (!(dist < a.r + b.r)) continue;
+          const nx = dist > 0 ? dx / dist : 1, ny = dist > 0 ? dy / dist : 0;
+          const ma = this.massOf(a), mb = this.massOf(b);
+          const rel = (a.vx - b.vx) * nx + (a.vy - b.vy) * ny;
+          if (rel > 0) {
+            const j0 = ((1 + this.restitution) * rel) / (1 / ma + 1 / mb);
+            a.vx -= (j0 / ma) * nx; a.vy -= (j0 / ma) * ny;
+            b.vx += (j0 / mb) * nx; b.vy += (j0 / mb) * ny;
+          }
+          const push = a.r + b.r - dist;
+          a.x -= nx * push * (mb / (ma + mb)); a.y -= ny * push * (mb / (ma + mb));
+          b.x += nx * push * (ma / (ma + mb)); b.y += ny * push * (ma / (ma + mb));
+          const k = pairKey(a, b);
+          if (now.has(k)) continue; // with substeps, a pair is reported once a step: its first touch
+          now.add(k);
+          contacts.push({ a, b, nx, ny, speed: Math.max(0, rel), fresh: !this.touching.has(k) });
+        }
       }
     }
     this.touching = now;
@@ -350,13 +411,15 @@ export function walkPath(
  * The engine's rules in plain words, with a game's numbers filled in, for the rules text that players (and the
  * programs playing) read. `testTool` names the game's way to try code against the engine, if it has one.
  */
-export function physicsRules(w: { dt: number; drag: number; restitution: number; solidBounce?: number; zones?: { kind: string; drag?: number; grip?: number }[]; testTool?: string }): string {
+export function physicsRules(w: { dt: number; drag: number; restitution: number; solidBounce?: number; zones?: { kind: string; drag?: number; grip?: number }[]; maxSpeed?: number; substeps?: number; testTool?: string }): string {
   const zones = (w.zones ?? []).map((z) => `${z.kind}: drag ${z.drag ?? w.drag}${z.grip !== undefined ? `, thrust x ${z.grip}` : ""}`).join("; ");
   return [
-    `PHYSICS (the arena-physics engine, the same in every game built on it): time moves in fixed steps of ${+w.dt.toFixed(4)} s.`,
+    `PHYSICS (the arena-physics engine, the same in every game built on it): time moves in fixed steps of ${+w.dt.toFixed(4) || +w.dt.toPrecision(2)} s.`,
     `Each step, in order: your thrust changes your velocity (velocity += thrust x acceleration x dt); drag slows every body (velocity x= max(0, 1 - drag x dt), drag ${w.drag} unless a zone says otherwise); bodies move (position += velocity x dt);`,
     `${w.solidBounce !== undefined ? `a body that overlaps a solid obstacle is put back on its surface and bounces off it, keeping ${w.solidBounce} of its speed into the surface; ` : ""}touching bodies exchange momentum by mass (the heavier one is moved less; restitution ${w.restitution}) and are pushed apart.`,
     zones ? `Zones change the bodies inside them: ${zones}.` : "",
+    w.maxSpeed !== undefined ? `No body moves faster than ${w.maxSpeed}: a faster one is slowed to that speed just before it moves.` : "",
+    (w.substeps ?? 1) > 1 ? `Each step's move is made in ${w.substeps} equal parts, with obstacles and contacts handled after each part.` : "",
     `Nothing is random inside the engine: the same inputs always give the same result${w.testTool ? `, so ${w.testTool} shows exactly what will happen against the code you test against` : ""}.`,
   ].filter(Boolean).join(" ");
 }

@@ -41,6 +41,11 @@ describe("new World: a bad description is an error that says what is wrong", () 
     ["a zone with negative drag", (d) => { d.zones[0].drag = -1; }, /zone 0: drag must be a finite number, 0 or more/],
     ["a zone with NaN grip", (d) => { d.zones[0].grip = NaN; }, /zone 0: grip must be a finite number, 0 or more/],
     ["a zone with no kind", (d) => { delete d.zones[0].kind; }, /zone 0: kind must be a string/],
+    ["maxSpeed of 0", (d) => { d.maxSpeed = 0; }, /maxSpeed must be a finite number above 0/],
+    ["substeps of 0", (d) => { d.substeps = 0; }, /substeps must be a whole number, 1 or more \(got 0\)/],
+    ["substeps of 1.5", (d) => { d.substeps = 1.5; }, /substeps must be a whole number, 1 or more/],
+    ["portable that is not true or false", (d) => { d.portable = "yes"; }, /portable must be true or false/],
+    ["strict that is not true or false", (d) => { d.strict = 1; }, /strict must be true or false/],
   ];
   for (const [name, change, message] of cases) {
     it(name, () => {
