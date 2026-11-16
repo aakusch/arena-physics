@@ -88,6 +88,23 @@ export interface WorldDef {
    * body's position or velocity is NaN or infinite. Default false: they are taken as they are.
    */
   strict?: boolean;
+  /** Steps already taken. Default 0. snapshot() sets it. */
+  tick?: number;
+  /** The pairs of body ids that touched in the last step, so `fresh` stays right. Default none. snapshot() sets it. */
+  touching?: [string, string][];
+}
+
+/**
+ * A world's whole state as plain data: it survives JSON. It is also a world description, so
+ * new World(snapshot) gives a world that continues exactly as the first one would. Hooks are code, not data:
+ * set them again on the new world.
+ */
+export interface WorldSnapshot extends WorldDef {
+  bodies: Body[];
+  solids: Solid[];
+  zones: Zone[];
+  tick: number;
+  touching: [string, string][];
 }
 
 export interface Contact {
@@ -123,8 +140,9 @@ export interface Hooks {
 type Length = (x: number, y: number) => number;
 const exactLength: Length = (x, y) => Math.sqrt(x * x + y * y);
 const insideCircle = (p: Vec, c: Circle, length: Length) => length(p.x - c.x, p.y - c.y) < c.r;
-/** The name of a pair of bodies in the set of touching pairs. JSON keeps any two pairs of ids apart. */
-const pairKey = (a: Body, b: Body) => JSON.stringify([a.id, b.id]);
+/** The name of a pair of body ids in the set of touching pairs. JSON keeps any two pairs of ids apart. */
+const pairKey = (a: string, b: string) => JSON.stringify([a, b]);
+const copySolid = (s: Solid): Solid => (s.holes ? { ...s, holes: s.holes.map((h) => ({ ...h })) } : { ...s });
 
 // ---------- checks: a bad number is an error that says what is wrong, not a NaN some steps later ----------
 
@@ -188,15 +206,16 @@ export class World {
     this.portable = def.portable ?? false;
     this.strict = def.strict ?? false;
     this.length = this.portable ? exactLength : Math.hypot;
-    for (const b of def.bodies) this.bodies.push(this.makeBody(b));
+    for (const b of def.bodies) this.addBody(b);
     this.solids = (def.solids ?? []).map((s, i) => {
       const what = `World: solid ${i}`;
       circle(s, what);
       atLeast0(s.bounce, `${what}: bounce`);
-      if (s.holes === undefined) return { ...s };
-      list(s.holes, `${what}: holes`);
-      s.holes.forEach((h, k) => circle(h, `${what}, hole ${k}`));
-      return { ...s, holes: s.holes.map((h) => ({ ...h })) };
+      if (s.holes !== undefined) {
+        list(s.holes, `${what}: holes`);
+        s.holes.forEach((h, k) => circle(h, `${what}, hole ${k}`));
+      }
+      return copySolid(s);
     });
     this.zones = (def.zones ?? []).map((z, i) => {
       const what = `World: zone ${i}`;
@@ -206,6 +225,50 @@ export class World {
       if (z.grip !== undefined) atLeast0(z.grip, `${what}: grip`);
       return { ...z };
     });
+    if (def.tick !== undefined) whole(def.tick, 0, "World: tick");
+    this.tick = def.tick ?? 0;
+    for (const pair of def.touching ?? []) {
+      check(Array.isArray(pair) && pair.length === 2 && pair.every((id) => typeof id === "string"), "World: touching", "a list of [id, id] pairs", JSON.stringify(def.touching));
+      for (const id of pair) if (!this.bodies.some((b) => b.id === id)) throw new Error(`World: touching: there is no body "${id}"`);
+      this.touching.add(pairKey(pair[0], pair[1]));
+    }
+  }
+
+  /**
+   * The world's whole state as plain data. new World(snapshot) continues exactly as this world would
+   * (set the hooks again: they are code, not data). Use it to record a replay, or to try a plan from a
+   * saved state without changing the real world.
+   */
+  snapshot(): WorldSnapshot {
+    return {
+      dt: this.dt,
+      drag: this.drag,
+      restitution: this.restitution,
+      ...(this.maxSpeed !== undefined ? { maxSpeed: this.maxSpeed } : {}),
+      ...(this.substeps !== 1 ? { substeps: this.substeps } : {}),
+      ...(this.portable ? { portable: true } : {}),
+      ...(this.strict ? { strict: true } : {}),
+      bodies: this.bodies.map((b) => ({ id: b.id, x: b.x, y: b.y, r: b.r, vx: b.vx, vy: b.vy, mass: b.mass, drag: b.drag, tags: [...b.tags] })),
+      solids: this.solids.map(copySolid),
+      zones: this.zones.map((z) => ({ ...z })),
+      tick: this.tick,
+      touching: [...this.touching].map((k) => JSON.parse(k) as [string, string]),
+    };
+  }
+
+  /** Add a body at the end of the list. Checks it and fills in its defaults, like new World() does. */
+  addBody(def: BodyDef): Body {
+    const b = this.makeBody(def);
+    this.bodies.push(b);
+    return b;
+  }
+
+  /** Take a body out of the world and forget its contacts. Returns the body. */
+  removeBody(id: string): Body {
+    const b = this.body(id);
+    this.bodies.splice(this.bodies.indexOf(b), 1);
+    for (const k of this.touching) if ((JSON.parse(k) as string[]).includes(id)) this.touching.delete(k);
+    return b;
   }
 
   /** Check a body's description and fill in its defaults. */
@@ -332,7 +395,7 @@ export class World {
           const push = a.r + b.r - dist;
           a.x -= nx * push * (mb / (ma + mb)); a.y -= ny * push * (mb / (ma + mb));
           b.x += nx * push * (ma / (ma + mb)); b.y += ny * push * (ma / (ma + mb));
-          const k = pairKey(a, b);
+          const k = pairKey(a.id, b.id);
           if (now.has(k)) continue; // with substeps, a pair is reported once a step: its first touch
           now.add(k);
           contacts.push({ a, b, nx, ny, speed: Math.max(0, rel), fresh: !this.touching.has(k) });

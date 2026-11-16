@@ -46,6 +46,9 @@ describe("new World: a bad description is an error that says what is wrong", () 
     ["substeps of 1.5", (d) => { d.substeps = 1.5; }, /substeps must be a whole number, 1 or more/],
     ["portable that is not true or false", (d) => { d.portable = "yes"; }, /portable must be true or false/],
     ["strict that is not true or false", (d) => { d.strict = 1; }, /strict must be true or false/],
+    ["a negative tick", (d) => { d.tick = -1; }, /tick must be a whole number, 0 or more/],
+    ["a bad touching list", (d) => { d.touching = [["a"]]; }, /touching must be a list of \[id, id\] pairs/],
+    ["a touching pair with an unknown body", (d) => { d.touching = [["a", "ghost"]]; }, /touching: there is no body "ghost"/],
   ];
   for (const [name, change, message] of cases) {
     it(name, () => {
