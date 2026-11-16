@@ -7,34 +7,46 @@
  * deterministic: no clocks, no randomness inside the engine, the same inputs give the same world every time.
  *
  * A world is plain data (WorldDef): bodies, solid obstacles, zones and a time step. A new game, or a player's
- * idea for one, starts as such a description plus a little game code.
+ * idea for one, starts as such a description plus a little game code. snapshot() gives the state back as data.
  *
  * One step, in order:
- *   1. drag: each body's velocity is scaled by max(0, 1 - drag x dt) (a zone or a hook can change a body's drag)
+ *   1. drag: each body's velocity is scaled by max(0, 1 - drag x dt). The drag is what the drag hook returns,
+ *      else the drag of the first zone the body's centre is in, else the body's own.
  *   2. move: position += velocity x dt
  *   3. solids: a body overlapping a solid obstacle is put back on its surface and bounces off it
- *   4. contacts: every pair of touching bodies exchanges momentum by mass (with the world's restitution) and is
- *      pushed apart; the step reports each contact, and whether it is new since the last step
+ *   4. contacts: every pair of overlapping bodies exchanges momentum by mass (with the world's restitution) and
+ *      is pushed apart; the step reports each contact, and whether it is new since the last step
  * Forces from the game (thrust, a dash) are applied before step() as velocity changes: accelerate() and impulse().
+ *
+ * Everything runs in list order, once: a body against each solid, then each pair of bodies (0-1, 0-2, 1-2 ...).
+ * So the order of the lists is part of the result, and a crowd of overlapping bodies takes a few steps to settle.
+ *
+ * Defaults are kept as they are so that recorded games replay the same. Four options change that on request:
+ * maxSpeed and substeps (fast bodies), portable (same bits on every JavaScript engine), strict (NaN is an error).
  */
 
 export interface Vec { x: number; y: number }
 export interface Circle { x: number; y: number; r: number }
 
+/** A body as you describe it. Numbers must be finite; a bad one is an error when the world is built. */
 export interface BodyDef {
+  /** unique in the world, not empty */
   id: string;
   x: number;
   y: number;
+  /** radius, above 0 */
   r: number;
+  /** velocity, default 0 */
   vx?: number;
   vy?: number;
-  /** default 1 */
+  /** above 0, default 1 */
   mass?: number;
-  /** default the world's drag */
+  /** 0 or more, default the world's drag. A zone's drag replaces it while the body is in the zone. */
   drag?: number;
   /** free-form tags a game uses to find its bodies (e.g. "disc", "unit") */
   tags?: string[];
 }
+/** A body in a world: live state. Game code may read and write it between steps. */
 export interface Body extends Required<Omit<BodyDef, "tags">> {
   tags: string[];
 }
@@ -44,24 +56,30 @@ export interface Body extends Required<Omit<BodyDef, "tags">> {
  * block a body whose centre is inside one of its holes, and a path passes through a hole.
  */
 export interface Solid extends Circle {
-  /** share of the speed into the surface kept after the bounce (0 to 1) */
+  /** share of the speed into the surface kept after the bounce (0 to 1; above 1 adds speed) */
   bounce: number;
   holes?: Circle[];
 }
 
-/** A region that changes how bodies inside it behave: drag (slippery ice is low drag) and grip (thrust share). */
+/**
+ * A region that changes how bodies inside it behave: drag (slippery ice is low drag) and grip (thrust share).
+ * A body is in a zone when its centre is. Where zones overlap, the first in the list counts, for both values.
+ */
 export interface Zone extends Circle {
+  /** a name for game code and the rules text, e.g. "ice" */
   kind: string;
+  /** replaces the drag of bodies in the zone (0 or more) */
   drag?: number;
+  /** what world.grip() returns for bodies in the zone (0 or more, default 1). The game scales its thrust by it. */
   grip?: number;
 }
 
 export interface WorldDef {
-  /** seconds per step */
+  /** seconds per step, above 0 */
   dt: number;
-  /** drag for bodies that set none */
+  /** drag for bodies that set none, 0 or more */
   drag: number;
-  /** share of the closing speed kept when two bodies collide (0 to 1) */
+  /** share of the closing speed kept when two bodies collide (0 to 1; above 1 adds speed) */
   restitution: number;
   bodies: BodyDef[];
   solids?: Solid[];
@@ -73,8 +91,8 @@ export interface WorldDef {
   maxSpeed?: number;
   /**
    * Make each step's move in this many equal parts, with solids and contacts handled after each part. Default 1.
-   * A body moves its whole part at once, so it can jump over a thing smaller than the jump. Nothing can pass
-   * through a body or a solid when maxSpeed x dt / substeps is no more than the smallest body radius.
+   * A body moves its whole part at once, so it can jump over a thing smaller than the jump. A move cannot jump
+   * over a body or a solid when maxSpeed x dt / substeps is no more than the smallest body radius.
    */
   substeps?: number;
   /**
@@ -107,6 +125,7 @@ export interface WorldSnapshot extends WorldDef {
   touching: [string, string][];
 }
 
+/** Two bodies that overlapped in a step. `a` comes before `b` in world.bodies. */
 export interface Contact {
   a: Body;
   b: Body;
@@ -130,7 +149,10 @@ export interface SolidHit {
   speed: number;
 }
 
-/** Game hooks: change a body's mass or drag for this step (an ability, a zone). Return undefined to keep it. */
+/**
+ * Game hooks: change a body's mass or drag for this step (an ability, a zone). Return undefined to keep it.
+ * Any other return must be a finite number (mass above 0, drag 0 or more), or the step throws.
+ */
 export interface Hooks {
   mass?: (b: Body) => number | undefined;
   drag?: (b: Body) => number | undefined;
@@ -173,7 +195,7 @@ export class World {
   readonly substeps: number;
   readonly portable: boolean;
   readonly strict: boolean;
-  /** In list order. The order matters: pairs of bodies are resolved in it. */
+  /** The order matters: pairs of bodies are resolved in it. Change the list with addBody() and removeBody(). */
   readonly bodies: Body[] = [];
   readonly solids: Solid[];
   readonly zones: Zone[];
@@ -289,10 +311,12 @@ export class World {
     return { id: b.id, x: b.x, y: b.y, r: b.r, vx: b.vx ?? 0, vy: b.vy ?? 0, mass: b.mass ?? 1, drag: b.drag ?? this.drag, tags: [...(b.tags ?? [])] };
   }
 
+  /** seconds passed: tick x dt */
   get t(): number {
     return this.tick * this.dt;
   }
 
+  /** The body with this id. Throws if there is none. */
   body(id: string): Body {
     const b = this.bodies.find((x) => x.id === id);
     if (!b) throw new Error(`No body "${id}"`);
@@ -323,16 +347,16 @@ export class World {
     return drag;
   }
 
-  /** Change a body's velocity by an acceleration over one step (thrust). */
+  /** Change a body's velocity by an acceleration over one step (thrust). Call it before step(). */
   accelerate(b: Body, ax: number, ay: number) {
-    if (this.strict) check(isNumber(ax) && isNumber(ay), `accelerate: body "${b.id}": ax and ay`, "finite numbers", `${ax}, ${ay}`);
+    if (this.strict && !(isNumber(ax) && isNumber(ay))) throw new Error(`accelerate: body "${b.id}": ax and ay must be finite numbers (got ${ax}, ${ay})`);
     b.vx += ax * this.dt;
     b.vy += ay * this.dt;
   }
 
   /** Change a body's velocity at once (a dash, a kick). */
   impulse(b: Body, dvx: number, dvy: number) {
-    if (this.strict) check(isNumber(dvx) && isNumber(dvy), `impulse: body "${b.id}": dvx and dvy`, "finite numbers", `${dvx}, ${dvy}`);
+    if (this.strict && !(isNumber(dvx) && isNumber(dvy))) throw new Error(`impulse: body "${b.id}": dvx and dvy must be finite numbers (got ${dvx}, ${dvy})`);
     b.vx += dvx;
     b.vy += dvy;
   }
