@@ -83,11 +83,31 @@ export interface Hooks {
 
 const insideCircle = (p: Vec, c: Circle) => Math.hypot(p.x - c.x, p.y - c.y) < c.r;
 
+// ---------- checks: a bad number is an error that says what is wrong, not a NaN some steps later ----------
+
+const show = (v: unknown) => (typeof v === "string" ? `"${v}"` : String(v));
+function check(ok: boolean, what: string, rule: string, got: unknown): asserts ok {
+  if (!ok) throw new Error(`${what} must be ${rule} (got ${show(got)})`);
+}
+const isNumber = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+const isObject = (v: unknown): v is object => typeof v === "object" && v !== null;
+const finite = (v: unknown, what: string) => check(isNumber(v), what, "a finite number", v);
+const above0 = (v: unknown, what: string) => check(isNumber(v) && v > 0, what, "a finite number above 0", v);
+const atLeast0 = (v: unknown, what: string) => check(isNumber(v) && v >= 0, what, "a finite number, 0 or more", v);
+const list = (v: unknown, what: string) => check(Array.isArray(v), what, "a list", v);
+function circle(c: Circle, what: string) {
+  check(isObject(c), what, "an object", c);
+  finite(c.x, `${what}: x`);
+  finite(c.y, `${what}: y`);
+  above0(c.r, `${what}: r`);
+}
+
 export class World {
   readonly dt: number;
   readonly drag: number;
   readonly restitution: number;
-  readonly bodies: Body[];
+  /** In list order. The order matters: pairs of bodies are resolved in it. */
+  readonly bodies: Body[] = [];
   readonly solids: Solid[];
   readonly zones: Zone[];
   hooks: Hooks = {};
@@ -95,13 +115,54 @@ export class World {
   tick = 0;
   private touching = new Set<string>();
 
+  /** Build a world from its description. The world copies the description: changing one later does not change the other. */
   constructor(def: WorldDef) {
+    check(isObject(def), "World: the world description", "an object", def);
+    above0(def.dt, "World: dt");
+    atLeast0(def.drag, "World: drag");
+    atLeast0(def.restitution, "World: restitution");
+    list(def.bodies, "World: bodies");
+    if (def.solids !== undefined) list(def.solids, "World: solids");
+    if (def.zones !== undefined) list(def.zones, "World: zones");
     this.dt = def.dt;
     this.drag = def.drag;
     this.restitution = def.restitution;
-    this.bodies = def.bodies.map((b) => ({ id: b.id, x: b.x, y: b.y, r: b.r, vx: b.vx ?? 0, vy: b.vy ?? 0, mass: b.mass ?? 1, drag: b.drag ?? def.drag, tags: b.tags ?? [] }));
-    this.solids = def.solids ?? [];
-    this.zones = def.zones ?? [];
+    for (const b of def.bodies) this.bodies.push(this.makeBody(b));
+    this.solids = (def.solids ?? []).map((s, i) => {
+      const what = `World: solid ${i}`;
+      circle(s, what);
+      atLeast0(s.bounce, `${what}: bounce`);
+      if (s.holes === undefined) return { ...s };
+      list(s.holes, `${what}: holes`);
+      s.holes.forEach((h, k) => circle(h, `${what}, hole ${k}`));
+      return { ...s, holes: s.holes.map((h) => ({ ...h })) };
+    });
+    this.zones = (def.zones ?? []).map((z, i) => {
+      const what = `World: zone ${i}`;
+      circle(z, what);
+      check(typeof z.kind === "string", `${what}: kind`, "a string", z.kind);
+      if (z.drag !== undefined) atLeast0(z.drag, `${what}: drag`);
+      if (z.grip !== undefined) atLeast0(z.grip, `${what}: grip`);
+      return { ...z };
+    });
+  }
+
+  /** Check a body's description and fill in its defaults. */
+  private makeBody(b: BodyDef): Body {
+    const at = `World: body ${this.bodies.length}`;
+    check(isObject(b), at, "an object", b);
+    check(typeof b.id === "string" && b.id !== "", `${at}: id`, "a string that is not empty", b.id);
+    if (this.bodies.some((x) => x.id === b.id)) throw new Error(`World: two bodies have the id "${b.id}"`);
+    const what = `World: body "${b.id}"`;
+    finite(b.x, `${what}: x`);
+    finite(b.y, `${what}: y`);
+    above0(b.r, `${what}: r`);
+    if (b.vx !== undefined) finite(b.vx, `${what}: vx`);
+    if (b.vy !== undefined) finite(b.vy, `${what}: vy`);
+    if (b.mass !== undefined) above0(b.mass, `${what}: mass`);
+    if (b.drag !== undefined) atLeast0(b.drag, `${what}: drag`);
+    if (b.tags !== undefined) check(Array.isArray(b.tags) && b.tags.every((t) => typeof t === "string"), `${what}: tags`, "a list of strings", b.tags);
+    return { id: b.id, x: b.x, y: b.y, r: b.r, vx: b.vx ?? 0, vy: b.vy ?? 0, mass: b.mass ?? 1, drag: b.drag ?? this.drag, tags: [...(b.tags ?? [])] };
   }
 
   get t(): number {
@@ -124,8 +185,18 @@ export class World {
     return this.zoneAt(b)?.grip ?? 1;
   }
 
+  /** A body's mass this step: what the mass hook returns, else its own. */
   massOf(b: Body): number {
-    return this.hooks.mass?.(b) ?? b.mass;
+    const mass = this.hooks.mass?.(b) ?? b.mass;
+    check(isNumber(mass) && mass > 0, `Mass of body "${b.id}"`, "a finite number above 0", mass);
+    return mass;
+  }
+
+  /** A body's drag this step: what the drag hook returns, else its zone's drag, else its own. */
+  dragOf(b: Body): number {
+    const drag = this.hooks.drag?.(b) ?? this.zoneAt(b)?.drag ?? b.drag;
+    check(isNumber(drag) && drag >= 0, `Drag of body "${b.id}"`, "a finite number, 0 or more", drag);
+    return drag;
   }
 
   /** Change a body's velocity by an acceleration over one step (thrust). */
@@ -144,9 +215,9 @@ export class World {
   step(): Contact[] {
     const dt = this.dt;
     for (const b of this.bodies) {
-      const drag = this.hooks.drag?.(b) ?? this.zoneAt(b)?.drag ?? b.drag;
-      b.vx *= Math.max(0, 1 - drag * dt);
-      b.vy *= Math.max(0, 1 - drag * dt);
+      const keep = Math.max(0, 1 - this.dragOf(b) * dt);
+      b.vx *= keep;
+      b.vy *= keep;
       b.x += b.vx * dt;
       b.y += b.vy * dt;
       for (const s of this.solids) {
