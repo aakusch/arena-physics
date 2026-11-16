@@ -39,7 +39,10 @@ export interface Body extends Required<Omit<BodyDef, "tags">> {
   tags: string[];
 }
 
-/** A solid circle: bodies bounce off it. Holes (e.g. craters blown into rock) are not solid. */
+/**
+ * A solid circle: bodies bounce off it. Holes (e.g. craters blown into rock) are not solid: a solid does not
+ * block a body whose centre is inside one of its holes, and a path passes through a hole.
+ */
 export interface Solid extends Circle {
   /** share of the speed into the surface kept after the bounce (0 to 1) */
   bounce: number;
@@ -71,8 +74,21 @@ export interface Contact {
   /** unit normal from a to b */
   nx: number;
   ny: number;
+  /** how fast the two were closing along the normal before they bounced (0 if they were not closing) */
+  speed: number;
   /** true when the two were not touching at the end of the previous step */
   fresh: boolean;
+}
+
+/** A body that bounced off a solid in the last step. */
+export interface SolidHit {
+  body: Body;
+  solid: Solid;
+  /** unit normal from the solid's centre to the body */
+  nx: number;
+  ny: number;
+  /** how fast the body was moving into the solid before it bounced */
+  speed: number;
 }
 
 /** Game hooks: change a body's mass or drag for this step (an ability, a zone). Return undefined to keep it. */
@@ -82,6 +98,8 @@ export interface Hooks {
 }
 
 const insideCircle = (p: Vec, c: Circle) => Math.hypot(p.x - c.x, p.y - c.y) < c.r;
+/** The name of a pair of bodies in the set of touching pairs. JSON keeps any two pairs of ids apart. */
+const pairKey = (a: Body, b: Body) => JSON.stringify([a.id, b.id]);
 
 // ---------- checks: a bad number is an error that says what is wrong, not a NaN some steps later ----------
 
@@ -113,6 +131,8 @@ export class World {
   hooks: Hooks = {};
   /** steps taken */
   tick = 0;
+  /** the bodies that bounced off a solid in the last step */
+  solidHits: SolidHit[] = [];
   private touching = new Set<string>();
 
   /** Build a world from its description. The world copies the description: changing one later does not change the other. */
@@ -211,9 +231,13 @@ export class World {
     b.vy += dvy;
   }
 
-  /** Advance one step. Returns the contacts between bodies after this step's collisions. */
+  /**
+   * Advance one step. Returns the contacts between bodies after this step's collisions.
+   * Two centres on exactly the same point have no direction between them: the engine then uses +x.
+   */
   step(): Contact[] {
     const dt = this.dt;
+    this.solidHits = [];
     for (const b of this.bodies) {
       const keep = Math.max(0, 1 - this.dragOf(b) * dt);
       b.vx *= keep;
@@ -222,11 +246,13 @@ export class World {
       b.y += b.vy * dt;
       for (const s of this.solids) {
         const dx = b.x - s.x, dy = b.y - s.y, d = Math.hypot(dx, dy), min = s.r + b.r;
-        if (d < min && d > 0) {
-          const nx = dx / d, ny = dy / d, vn = b.vx * nx + b.vy * ny;
-          if (vn < 0) { b.vx -= (1 + s.bounce) * vn * nx; b.vy -= (1 + s.bounce) * vn * ny; }
-          b.x = s.x + nx * min; b.y = s.y + ny * min;
+        if (!(d < min) || s.holes?.some((h) => insideCircle(b, h))) continue;
+        const nx = d > 0 ? dx / d : 1, ny = d > 0 ? dy / d : 0, vn = b.vx * nx + b.vy * ny;
+        if (vn < 0) {
+          b.vx -= (1 + s.bounce) * vn * nx; b.vy -= (1 + s.bounce) * vn * ny;
+          this.solidHits.push({ body: b, solid: s, nx, ny, speed: -vn });
         }
+        b.x = s.x + nx * min; b.y = s.y + ny * min;
       }
     }
     const contacts: Contact[] = [];
@@ -235,8 +261,8 @@ export class World {
       for (let j = i + 1; j < this.bodies.length; j++) {
         const a = this.bodies[i]!, b = this.bodies[j]!;
         const dx = b.x - a.x, dy = b.y - a.y, dist = Math.hypot(dx, dy);
-        if (!(dist < a.r + b.r && dist > 0)) continue;
-        const nx = dx / dist, ny = dy / dist;
+        if (!(dist < a.r + b.r)) continue;
+        const nx = dist > 0 ? dx / dist : 1, ny = dist > 0 ? dy / dist : 0;
         const ma = this.massOf(a), mb = this.massOf(b);
         const rel = (a.vx - b.vx) * nx + (a.vy - b.vy) * ny;
         if (rel > 0) {
@@ -247,9 +273,9 @@ export class World {
         const push = a.r + b.r - dist;
         a.x -= nx * push * (mb / (ma + mb)); a.y -= ny * push * (mb / (ma + mb));
         b.x += nx * push * (ma / (ma + mb)); b.y += ny * push * (ma / (ma + mb));
-        const k = `${a.id}|${b.id}`;
+        const k = pairKey(a, b);
         now.add(k);
-        contacts.push({ a, b, nx, ny, fresh: !this.touching.has(k) });
+        contacts.push({ a, b, nx, ny, speed: Math.max(0, rel), fresh: !this.touching.has(k) });
       }
     }
     this.touching = now;
