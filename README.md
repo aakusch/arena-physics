@@ -55,6 +55,8 @@ Things worth knowing:
   (0-1, 0-2, 1-2 ...), once, in list order. A crowd of overlapping bodies takes a few steps to settle.
 - **A body is in a zone when its centre is.** Where zones overlap, the first in the list counts. A zone's drag
   replaces the body's own drag. `grip` is not applied for you: scale your thrust by `world.grip(body)`.
+- **One pass.** Solids are handled before contacts, so a body pushed by another body can end a step a little
+  inside a solid. The next step puts it back on the surface.
 - **Same point.** Two centres on exactly the same point have no direction between them, so the engine pushes
   along +x. A body that starts inside a solid or another body is pushed out in one step.
 - **Bad numbers are errors.** `new World()` checks every number in the description and says which one is wrong
